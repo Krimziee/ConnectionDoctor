@@ -614,11 +614,6 @@ function Invoke-Tick {
     Update-Test
 }
 
-function Update-Paused {
-    # The monitor measures unless the Pause button stops it
-    $script:Shared.Paused = $script:State.UserPaused
-}
-
 function Stop-Everything {
     if (-not $script:Shared) { return }   # the monitor never started
     $script:Shared.Stop = $true
@@ -656,7 +651,7 @@ function New-DoctorPage {
         Invoke-UiSafely {
             if (-not $script:Shared) { return }   # the monitor hasn't started yet
             $script:State.UserPaused = -not $script:State.UserPaused
-            Update-Paused
+            $script:Shared.Paused = $script:State.UserPaused
             $script:Ui.PauseButton.Content = if ($script:State.UserPaused) { 'Resume' } else { 'Pause' }
             Add-Event 'info' $(if ($script:State.UserPaused) { 'Live monitor paused.' } else { 'Live monitor resumed.' })
             Update-Verdict
@@ -679,7 +674,7 @@ function Start-Monitor {
     if ($script:Shared) { return }
     $connection = if ($Connection) { $Connection } else { Get-ConnectionInfo }
     $script:Shared = New-SharedState $script:Targets $connection
-    Update-Paused
+    $script:Shared.Paused = $script:State.UserPaused
     $script:State.Started = Get-Date
     $script:State.BaselineErrors = if ($PSBoundParameters.ContainsKey('BaselineErrors')) { $BaselineErrors } else { Get-AdapterErrorCount $connection.InterfaceIndex }
     Update-Header

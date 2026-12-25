@@ -13,7 +13,7 @@
 #>
 
 $ErrorActionPreference = 'Stop'
-$script:Version = '0.1.2'
+$script:Version = '0.1.3'
 
 try {
     foreach ($module in 'Network', 'Monitor', 'Judge', 'Tests', 'Ui') {

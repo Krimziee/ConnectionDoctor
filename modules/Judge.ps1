@@ -14,8 +14,6 @@ $script:Limits = @{
     Region      = @{ LossWarn = 5; LossBad = 10; JitterWarn = 10; JitterBad = 25; MedianWarn = 1e9; MedianBad = 1e9 }
 }
 
-$script:StatusRank = @{ none = -1; good = 0; warn = 1; bad = 2 }
-
 function Get-SampleStats {
     # Samples: objects with .Ms ($null = lost)
     param($Samples)
@@ -57,13 +55,6 @@ function Get-TargetStatus {
     $status
 }
 
-function Get-WorstStatus {
-    param([string[]]$Statuses)
-    $worst = 'none'
-    foreach ($s in $Statuses) { if ($script:StatusRank[$s] -gt $script:StatusRank[$worst]) { $worst = $s } }
-    $worst
-}
-
 function Get-Verdict {
     <#
         The five questions, in order:
@@ -73,6 +64,8 @@ function Get-Verdict {
           4. Everything fine except a game region?       -> the route to that region
           5. Otherwise                                   -> healthy
         Status per target: good / warn / bad / none (not enough data).
+        Some routers and networks ignore pings on purpose, so "no ping came back" only counts
+        as "no connection" when nothing else answers either.
     #>
     param([hashtable]$Status, [hashtable]$Stats, [bool]$IsWifi, [bool]$HasRouter, [string[]]$InternetKeys, $Regions, [hashtable]$Names)
 
@@ -81,11 +74,16 @@ function Get-Verdict {
     $internetWarn = @($InternetKeys | Where-Object { $Status[$_] -eq 'warn' })
     $internetDead = @($InternetKeys | Where-Object { $Stats[$_] -and $Stats[$_].LossPct -ge 100 })
 
-    if ($HasRouter -and $Stats.Router -and $Stats.Router.LossPct -ge 100) {
+    # The latest test, not the whole window: a region's window still holds old answers after the internet drops
+    $regionsAnswer = [bool]($Regions | Where-Object { $Stats[$_.Key] -and $null -ne $Stats[$_.Key].Last })
+    $allDead       = $internetDead.Count -eq $InternetKeys.Count -and -not $regionsAnswer
+    $routerSilent  = $HasRouter -and $Stats.Router -and $Stats.Router.LossPct -ge 100
+
+    if ($routerSilent -and $allDead) {
         return @{ Key = 'norouter'; Level = 'bad'; Title = "Your PC can't reach your router"
                   Detail = 'Nothing past this point can work. Check the cable or Wi-Fi connection, or restart the router.' }
     }
-    if ($internetDead.Count -eq $InternetKeys.Count) {
+    if ($allDead) {
         $routerAnswers = $HasRouter -and $Stats.Router -and $Stats.Router.Count -gt 0 -and $Stats.Router.LossPct -lt 100
         if (-not $routerAnswers) {
             return @{ Key = 'nonetwork'; Level = 'bad'; Title = 'No connection: no router was found and nothing answers'
@@ -96,12 +94,21 @@ function Get-Verdict {
     }
 
     # 1. Router
-    if ($Status.Router -eq 'bad') {
+    if ($Status.Router -eq 'bad' -and -not $routerSilent) {
         $detail = if ($IsWifi) { 'Pings to your own router are dropping or jumping around, so the problem is the Wi-Fi link. Try 5 GHz, move closer to the router, or use a cable.' }
                   else { 'Pings to your own router are dropping or jumping around even over a cable. Try another cable or router port, or restart the router.' }
         return @{ Key = 'home'; Level = 'bad'; Title = "The problem is inside your home ($place)"; Detail = $detail }
     }
+    # No ping gets through, but the game regions (not tested with pings) answer
+    if ($internetDead.Count -eq $InternetKeys.Count) {
+        return @{ Key = 'nopings'; Level = 'info'; Title = 'Your internet works, but this network blocks pings'
+                  Detail = 'The game regions answer, so you are online. Without pings this tool can only measure the game regions. Work, school and VPN networks often block them.' }
+    }
     # 2. Two or more internet targets
+    if ($internetBad.Count -ge 2 -and $routerSilent) {
+        return @{ Key = 'unstable'; Level = 'bad'; Title = 'Your connection is having problems'
+                  Detail = "$($internetBad.Count) of $($InternetKeys.Count) internet targets are unstable at the same time. Your router doesn't answer pings, so this tool can't tell whether it starts in your home or at your ISP. Try a cable or restart the router first." }
+    }
     if ($internetBad.Count -ge 2) {
         return @{ Key = 'isp'; Level = 'bad'; Title = 'Your ISP or line is having problems'
                   Detail = "Your router is fine, but $($internetBad.Count) of $($InternetKeys.Count) internet targets are unstable at the same time. That points past your home: the line or your ISP. If it keeps happening, the Route Check gives details to show your ISP." }
@@ -113,11 +120,12 @@ function Get-Verdict {
     if ($internetBad.Count -eq 1) {
         $oneProviderNote = " $($Names[$internetBad[0]]) is having a hiccup right now - that's on their side, not yours."
     }
+    if ($routerSilent) { $oneProviderNote += " (Your router doesn't answer pings, so the link to it couldn't be checked. That is normal for some routers.)" }
     # 4. Game regions
     if ($regionBad.Count -gt 0) {
         $list = $regionBad -join ', '
         return @{ Key = "region:$list"; Level = 'warn'; Title = "Your connection is fine, but the route to $list is unstable"
-                  Detail = "Your home network and internet look stable. The problem is somewhere between your ISP and $list - you can't fix that from your PC. Servers in another region may play better for now.$oneProviderNote" }
+                  Detail = "Your $(if (-not $routerSilent) { 'home network and ' })internet look$(if ($routerSilent) { 's' }) stable. The problem is somewhere between your ISP and $list - you can't fix that from your PC. Servers in another region may play better for now.$oneProviderNote" }
     }
     # Small hiccups
     if ($Status.Router -eq 'warn') {
@@ -126,11 +134,11 @@ function Get-Verdict {
     }
     if ($internetWarn.Count + $internetBad.Count -ge 2) {
         return @{ Key = 'ispwarn'; Level = 'warn'; Title = 'Mostly fine, with small hiccups beyond your router'
-                  Detail = "Your home network is stable, but the internet targets show some jitter or the odd lost packet. Often busy-hour traffic at the ISP.$oneProviderNote" }
+                  Detail = "$(if ($routerSilent) { 'The' } else { 'Your home network is stable, but the' }) internet targets show some jitter or the odd lost packet. Often busy-hour traffic at the ISP.$oneProviderNote" }
     }
     # 5. Healthy
-    @{ Key = if ($oneProviderNote) { 'healthy1' } else { 'healthy' }; Level = 'good'; Title = 'Your connection is healthy'
-       Detail = "Router, internet and game regions are all stable. If a game still lags, it's most likely the game server or your PC.$oneProviderNote" }
+    @{ Key = if ($internetBad.Count) { 'healthy1' } else { 'healthy' }; Level = 'good'; Title = 'Your connection is healthy'
+       Detail = "$(if ($routerSilent) { 'Internet' } else { 'Router, internet' }) and game regions are all stable. If a game still lags, it's most likely the game server or your PC.$oneProviderNote" }
 }
 
 function Get-RoundEvent {
@@ -143,9 +151,10 @@ function Get-RoundEvent {
 
     function Test-Spike($key, [double]$extra) {
         if (-not $Round.Ms.ContainsKey($key)) { return $false }
+        # No answer in the last minute: it ignores pings (or the verdict already says it's down), not a spike
+        if ($null -eq $Normal[$key]) { return $false }
         $ms = $Round.Ms[$key]
         if ($null -eq $ms) { return $true }
-        if ($null -eq $Normal[$key]) { return $false }
         $ms -gt ($Normal[$key] * 2 + $extra)
     }
     function Test-Lost($key) { $Round.Ms.ContainsKey($key) -and $null -eq $Round.Ms[$key] }
